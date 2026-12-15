@@ -1,12 +1,37 @@
-# Terraform state and backups (at any depth)
-**/*.tfstate
-**/*.tfstate.*
-**/*.tfstate.*.backup
-**/*.backup
+# Java / Maven (scoped to java-ingestor)
+java-ingestor/target/
+java-ingestor/.idea/
+java-ingestor/*.iml
+java-ingestor/.vscode/
+java-ingestor/*.class
+java-ingestor/*.log
+java-ingestor/.classpath
+java-ingestor/.project
+java-ingestor/.settings/
 
-# Terraform working directory (at any depth)
-**/.terraform/
+# Terraform (infra)
+infra/.terraform/
+infra/.terraform.lock.hcl
+infra/*.tfstate
+infra/*.tfstate.*
+infra/crash.log
+infra/*.tfvars
 
-# Crash logs (at any depth)
-**/crash.log
-**/crash.*.log
+# Python (python-tools)
+python-tools/__pycache__/
+python-tools/*.py[cod]
+python-tools/.venv/
+python-tools/venv/
+python-tools/.pytest_cache/
+python-tools/.ruff_cache/
+python-tools/dist/
+python-tools/build/
+python-tools/*.egg-info/
+
+# Local environment / secrets & OS junk
+.env
+.env.*
+**/.env
+**/.env.*
+.DS_Store
+Thumbs.db
