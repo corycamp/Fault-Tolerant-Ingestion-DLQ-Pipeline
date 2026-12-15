@@ -1,0 +1,12 @@
+# Terraform state and backups (at any depth)
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfstate.*.backup
+**/*.backup
+
+# Terraform working directory (at any depth)
+**/.terraform/
+
+# Crash logs (at any depth)
+**/crash.log
+**/crash.*.log
