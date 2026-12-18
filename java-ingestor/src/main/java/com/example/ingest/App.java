@@ -1,11 +1,22 @@
 package com.example.ingest;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
+
+import com.example.ingest.MessageBodyValidator.EventData;
+import com.example.ingest.MessageBodyValidator.ValidationResult;
 
 import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
@@ -16,39 +27,37 @@ import software.amazon.awssdk.services.sqs.model.GetQueueUrlResponse;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 
 
-/*
-    TODO: Read SQS
-    Read the SQS json data sent from test curl, process that json data into a file and store into S3.
-    If S3 successful, delete message from queue.
-*/
-
 public class App {
     public static void main(String[] args)
     {
         System.out.println("Ingesting Message Queue from AWS SQS");
 
+        //Check system enironment variables before opening clients
         String queueName = System.getenv("SQS_QUEUE_NAME");
         String bucketName = System.getenv("S3_BUCKET_NAME");
+        String dynamoDBTableName = System.getenv("DYNAMODB_TABLE_NAME");
 
-        if(queueName == null || queueName.isBlank() || bucketName == null || bucketName.isBlank())
+        if(queueName == null || queueName.isBlank() || bucketName == null || bucketName.isBlank() || dynamoDBTableName == null || dynamoDBTableName.isBlank())
         {
-            System.err.println("Set both SQS_QUEUE_NAME and S3_BUCKET_NAME environment variables.");
+            System.err.println("Set SQS_QUEUE_NAME, S3_BUCKET_NAME, and DYNAMODB_TABLE_NAME environment variables.");
             return;
         }
         else
         {
-            retrieveMessage(queueName, bucketName);
+            retrieveMessage(queueName, bucketName, dynamoDBTableName);
         }
     }
 
-    public static void retrieveMessage(String queueName, String bucketName)
+    public static void retrieveMessage(String queueName, String bucketName, String dynamoDBTableName)
     {
         try
         (
             SqsClient sqsClient = SqsClient.builder().build();
             S3Client s3Client = S3Client.builder().build();
+            DynamoDbClient dynamoDbClient = DynamoDbClient.builder().build();
         )
         {
+            //Set SQS client URL so we can view messages
             GetQueueUrlRequest getQueueUrlRequest = GetQueueUrlRequest.builder().queueName(queueName).build();
             GetQueueUrlResponse getQueueUrlResponse = sqsClient.getQueueUrl(getQueueUrlRequest);
             String queueUrl = getQueueUrlResponse.queueUrl();
@@ -59,31 +68,84 @@ public class App {
             ReceiveMessageRequest receiveMessageRequest = ReceiveMessageRequest.builder().queueUrl(queueUrl).waitTimeSeconds(10).maxNumberOfMessages(5).build();
             List<Message> messages = sqsClient.receiveMessage(receiveMessageRequest).messages();
 
+            System.out.println("size of messages = " + messages.size());
             for(Message message:messages)
             {
                 LocalDate date = LocalDate.now(ZoneOffset.UTC);
 
+                //Create delete message request
+                DeleteMessageRequest deleteMessageRequest = DeleteMessageRequest.builder().queueUrl(queueUrl).receiptHandle(message.receiptHandle()).build();
 
-                String s3key = "raw/year=" + date.getYear() + "/month=" + String.format("%02d", date.getMonthValue()) + "/day=" + String.format("%02d", date.getDayOfMonth()) + "/" + message.messageId() + ".json";
+                //Create s3 key
                 String messageBody = message.body();
 
-                try
-                {
-                    PutObjectRequest request = PutObjectRequest.builder().bucket(bucketName).key(s3key).contentType("application/json").build();
-                    PutObjectResponse response = s3Client.putObject(request, RequestBody.fromString(messageBody, StandardCharsets.UTF_8));
+                System.out.println("RAW BODY: " + messageBody);
+                //validate message body for malformed or missing json
+                ValidationResult validator = MessageBodyValidator.validate(messageBody);
 
-                    if(response.sdkHttpResponse().isSuccessful())
+                if(validator instanceof MessageBodyValidator.ValidationResult.Invalid invalid)
+                {
+                    System.err.println("Invalid message: " + invalid.errors());
+                    continue;
+                }
+                else if(validator instanceof MessageBodyValidator.ValidationResult.Valid valid)
+                {
+                    EventData event = valid.event();
+
+                    //Create s3 key
+                    String s3key = "raw/year=" + date.getYear()
+                        + "/month=" + String.format("%02d", date.getMonthValue())
+                        + "/day=" + String.format("%02d", date.getDayOfMonth())
+                        + "/event_type=" + event.event_type()
+                        + "/" + event.event_id() + ".json";
+
+                    //Checks if event_id exists in dynamoDB and skips if it does
+                    try
                     {
-                        //Delete message from queue if successfully added to s3
-                        DeleteMessageRequest deleteMessageRequest = DeleteMessageRequest.builder().queueUrl(queueUrl).receiptHandle(message.receiptHandle()).build();
+                        long ttlSeconds = Instant.now().plus(Duration.ofDays(7)).getEpochSecond();
+                        Map<String, AttributeValue> item = Map.of(
+                            "event_id", AttributeValue.fromS(event.event_id()),
+                            "ttl", AttributeValue.fromN(Long.toString(ttlSeconds))
+                        );
+
+                        PutItemRequest dynamoDbRequest = PutItemRequest.builder().tableName(dynamoDBTableName)
+                        .item(item)
+                        .conditionExpression("attribute_not_exists(event_id)")
+                        .build();
+
+                        dynamoDbClient.putItem(dynamoDbRequest);
+                    }
+                    catch(ConditionalCheckFailedException exception)
+                    {
+                        System.out.println("Event already exists");
                         sqsClient.deleteMessage(deleteMessageRequest);
                         System.out.println("Message with Id - " + message.messageId() + "  has been deleted from queue");
+                        continue;
                     }
-                }
-                catch(Exception exception)
-                {
-                    System.out.println("Issue putting object in S3");
-                    exception.printStackTrace();
+                    catch(DynamoDbException exception)
+                    {
+                        System.err.println("Issue writing to DynamoDB");
+                        exception.printStackTrace();
+                        continue;
+                    }
+
+                    try
+                    {
+                        PutObjectRequest request = PutObjectRequest.builder().bucket(bucketName).key(s3key).contentType("application/json").build();
+                        PutObjectResponse response = s3Client.putObject(request, RequestBody.fromString(messageBody, StandardCharsets.UTF_8));
+
+                        if(response.sdkHttpResponse().isSuccessful())
+                        {
+                            //Delete message from queue if successfully added to s3
+                            sqsClient.deleteMessage(deleteMessageRequest);
+                            System.out.println("Message with Id - " + message.messageId() + "  has been deleted from queue");
+                        }
+                    }
+                    catch(Exception exception)
+                    {
+                        System.out.println("Issue putting object in S3");
+                        exception.printStackTrace();
+                    }
                 }
             }
         }
