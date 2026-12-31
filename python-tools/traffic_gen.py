@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from time import sleep
 from dotenv import load_dotenv
 
 import os
@@ -58,6 +57,7 @@ def make_invalid_payload(mode:str) -> bytes:
     }).encode("utf-8")
 
 def send_task(url:str, task:tuple, seen_ids: list[str], seen_lock:threading.Lock):
+    print(f"task passed - {task}")
     kind, payload = task
     headers = {"Content-Type": "application/json"}
 
@@ -75,18 +75,23 @@ def send_task(url:str, task:tuple, seen_ids: list[str], seen_lock:threading.Lock
         return kind, event_id, resp.status_code
 
     resp = requests.post(url, data=payload, headers=headers, timeout=10)
-    return kind, event_id, resp.status_code
+    return kind, "invalid", resp.status_code
 
 # Run batches of valid, duplicate and invalid tasks into AWS SQS
 def run_batch(url:str, valid_count:int = 85, dup_count:int = 10, invalid_count:int = 5, workers:int = 8):
     seen_ids: list[str] = []
     seen_lock = threading.Lock()
 
-    valid_tasks = [("valid",make_valid_event(i)) for i in range(1, valid_count + 1)]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(send_task(url, task, seen_ids, seen_lock)) for task in valid_tasks]
-        for f in as_completed(futures):
-            f.result()
+    try:
+        valid_tasks = [("valid",make_valid_event(i)) for i in range(1, valid_count + 1)]
+        print("Starting valid tasks thread")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(send_task,url, task, seen_ids, seen_lock) for task in valid_tasks]
+            for f in as_completed(futures):
+                f.result()
+    except:
+        print("There was a problem loading valid tasks")
+        raise
 
     mixed_tasks = []
     for i in range(dup_count):
@@ -105,10 +110,14 @@ def run_batch(url:str, valid_count:int = 85, dup_count:int = 10, invalid_count:i
 
     random.shuffle(mixed_tasks)
     results = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(send_task(url, task, seen_ids, seen_lock)) for task in mixed_tasks]
-        for f in as_completed(futures):
-            results.append(f.result())
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(send_task,url, task, seen_ids, seen_lock) for task in mixed_tasks]
+            for f in as_completed(futures):
+                results.append(f.result())
+    except:
+        print("There was a problem loading mixed tasks")
+        raise
     return results
 
 
